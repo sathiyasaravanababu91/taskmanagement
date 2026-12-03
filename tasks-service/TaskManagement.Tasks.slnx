@@ -1,0 +1,8 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/TaskManagement.Tasks/TaskManagement.Tasks.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/TaskManagement.Tasks.Tests/TaskManagement.Tasks.Tests.csproj" />
+  </Folder>
+</Solution>

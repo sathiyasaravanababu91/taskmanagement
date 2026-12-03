@@ -1,0 +1,54 @@
+# E2E — build pipeline
+#
+# Compile-check only. This pipeline deliberately checks out nothing but this repo.
+#
+# Why it does not run the suite
+# -----------------------------
+# The suite needs a running system, which lives in five other repos. Getting one
+# in CI means either building from their source or pointing at a deployment.
+# Checking out sibling repos would violate INV-008 (no cross-repo references) and
+# standards/architecture.md §3.1 — a repo that needs a neighbour present is not
+# independent. Nothing is deployed yet, so there is no honest third option.
+#
+# So this pipeline does the one thing it genuinely can: compile every spec and
+# enumerate the tests. That catches a broken import, a type error, a renamed
+# fixture or a deleted helper — in seconds, with no infrastructure.
+#
+# Running the suite belongs in a post-deployment gate. urls.ts already reads
+# E2E_WEB_URL / E2E_GATEWAY_URL for exactly that; add a job here that sets them
+# once a dev or staging environment exists, and the coupling stays at zero.
+#
+# Locally the suite still boots the stack from sibling repos, because on a
+# developer machine they genuinely are siblings. See README.md.
+
+trigger:
+  branches:
+    include: [main]
+
+pr:
+  branches:
+    include: [main]
+
+pool:
+  vmImage: ubuntu-latest
+
+variables:
+  nodeVersion: 22.x
+
+steps:
+  - task: NodeTool@0
+    displayName: Install Node
+    inputs:
+      versionSpec: $(nodeVersion)
+
+  - script: npm ci
+    displayName: Install dependencies
+
+  # The dummy URLs put urls.ts into external mode, so playwright.config.ts returns
+  # `webServer: undefined`. Nothing is started even incidentally — "starts nothing"
+  # is structural here, not a happy accident of --list.
+  - script: npx playwright test --list
+    displayName: Compile and list specs
+    env:
+      E2E_WEB_URL: http://compile-check.invalid
+      E2E_GATEWAY_URL: http://compile-check.invalid

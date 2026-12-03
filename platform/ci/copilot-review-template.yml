@@ -1,0 +1,175 @@
+# Reusable ADO template: GitHub Copilot CLI review, posted to ADO PR threads.
+#
+# `resources: repositories` is the right mechanism here. It couples a repo to a
+# shared *template*, not to another repo's source — which is the sanctioned use
+# noted in standards/architecture.md §4. A repo still builds alone; only its
+# review pipeline reads this file.
+#
+# Consume it from a repo like this:
+#
+#   resources:
+#     repositories:
+#       - repository: platform
+#         type: git
+#         name: TaskManagement/platform
+#         ref: refs/heads/main
+#
+#   extends:
+#     template: ci/copilot-review-template.yml@platform
+#     parameters:
+#       reviewScope: 'src web'
+#
+# Requires (see platform/ci/README.md):
+#   - a GH_TOKEN secret with Copilot access, via variable group or Key Vault
+#   - the build identity granted "Contribute to pull requests" on the repo
+
+parameters:
+  - name: reviewScope
+    displayName: Paths to review, space-separated
+    type: string
+    default: '.'
+  - name: maxDiffBytes
+    displayName: Cap on diff size sent to the model
+    type: number
+    default: 200000
+  - name: failOnRequestChanges
+    displayName: Fail the build when the review requests changes
+    type: boolean
+    default: false
+  - name: variableGroup
+    displayName: Variable group holding GH_TOKEN
+    type: string
+    default: copilot-review
+
+jobs:
+  - job: CopilotReview
+    displayName: Copilot review
+    # PR builds only — there is no PR to comment on otherwise.
+    condition: eq(variables['Build.Reason'], 'PullRequest')
+    timeoutInMinutes: 20
+
+    variables:
+      - group: ${{ parameters.variableGroup }}
+
+    steps:
+      - checkout: self
+        # The diff is computed against the target branch, which needs real history.
+        fetchDepth: 0
+        persistCredentials: true
+
+      - task: NodeTool@0
+        displayName: Install Node
+        inputs:
+          versionSpec: 22.x
+
+      - script: npm install -g @github/copilot
+        displayName: Install Copilot CLI
+
+      - script: |
+          set -euo pipefail
+          mkdir -p .zerovity-review
+          # TargetBranch is "refs/heads/main" for Azure Repos but a bare branch
+          # name in some contexts, so strip the prefix from the raw value rather
+          # than from an already-prefixed string.
+          target="$(System.PullRequest.TargetBranch)"
+          target="${target#refs/heads/}"
+          git fetch --no-tags origin "+refs/heads/${target}:refs/remotes/origin/${target}"
+          base=$(git merge-base HEAD "origin/${target}")
+          echo "Diffing ${base}..HEAD over: ${{ parameters.reviewScope }}"
+          git diff --unified=3 "${base}" HEAD -- ${{ parameters.reviewScope }} \
+            > .zerovity-review/diff.patch
+          bytes=$(wc -c < .zerovity-review/diff.patch)
+          echo "diff: ${bytes} bytes"
+          if [ "${bytes}" -eq 0 ]; then
+            echo "##vso[task.setvariable variable=HasDiff]false"
+          else
+            # Truncate rather than fail: a partial review beats none, and the
+            # prompt tells the model the diff was cut.
+            head -c ${{ parameters.maxDiffBytes }} .zerovity-review/diff.patch \
+              > .zerovity-review/diff.trimmed && mv .zerovity-review/diff.trimmed .zerovity-review/diff.patch
+            echo "##vso[task.setvariable variable=HasDiff]true"
+          fi
+        displayName: Compute diff
+
+      - script: |
+          set -euo pipefail
+          {
+            echo "You are reviewing a pull request in the Task Management system."
+            echo
+            echo "## Output contract — follow exactly"
+            echo
+            echo "Write .zerovity-review/verdict.json and NOTHING else. Post no comments."
+            echo "You have no write or network tools; attempting to post will fail."
+            echo
+            echo '{'
+            echo '  "verdict": "approve" | "comment" | "request_changes",'
+            echo '  "summary": "two sentences at most",'
+            echo '  "findings": [{'
+            echo '    "file": "repo-relative path",'
+            echo '    "line": 42,'
+            echo '    "severity": "critical|high|medium|low|info",'
+            echo '    "rule": "INV-001 (optional)",'
+            echo '    "summary": "one sentence",'
+            echo '    "detail": "why it matters (optional)",'
+            echo '    "suggestion": "replacement code (optional)"'
+            echo '  }]'
+            echo '}'
+            echo
+            echo "Rules: report only defects you can point at in the diff. No style"
+            echo "opinions, no praise, no speculation. Omit a line number rather than"
+            echo "guessing one. If the diff is clean, return verdict approve and an"
+            echo "empty findings array."
+            echo
+            if [ -f .zerovity-review/invariants.json ]; then
+              echo "## Project invariants — cite the id when one is broken"
+              cat .zerovity-review/invariants.json
+              echo
+            fi
+            if [ -f README.md ]; then
+              echo "## Repository README"
+              head -c 20000 README.md
+              echo
+            fi
+            echo "## Diff"
+            echo '```diff'
+            cat .zerovity-review/diff.patch
+            echo '```'
+          } > .zerovity-review/prompt.md
+          wc -c < .zerovity-review/prompt.md | xargs echo "prompt bytes:"
+        displayName: Build prompt
+        condition: and(succeeded(), eq(variables.HasDiff, 'true'))
+
+      # Read-only by construction: no edit, no write_file, no gh. The model's only
+      # output is the verdict file.
+      - script: |
+          set -euo pipefail
+          copilot \
+            --prompt-file .zerovity-review/prompt.md \
+            --allow-tool 'shell(cat:*)' \
+            --allow-tool 'shell(head:*)' \
+            --allow-tool 'shell(grep:*)' \
+            --deny-tool 'edit' \
+            --deny-tool 'write_file' \
+            --log-level info
+          test -f .zerovity-review/verdict.json \
+            || { echo "##vso[task.logissue type=error]Copilot produced no verdict.json"; exit 1; }
+        displayName: Run Copilot review
+        condition: and(succeeded(), eq(variables.HasDiff, 'true'))
+        env:
+          GH_TOKEN: $(GH_TOKEN)
+          GITHUB_TOKEN: $(GH_TOKEN)
+
+      # SYSTEM_ACCESSTOKEN is NOT exposed to scripts unless mapped here.
+      - script: >
+          node $(Build.SourcesDirectory)/platform/ci/post-review-to-ado.mjs
+          --verdict .zerovity-review/verdict.json
+        displayName: Post review to the PR
+        condition: and(succeeded(), eq(variables.HasDiff, 'true'))
+        continueOnError: ${{ not(parameters.failOnRequestChanges) }}
+        env:
+          SYSTEM_ACCESSTOKEN: $(System.AccessToken)
+
+      - publish: .zerovity-review
+        artifact: copilot-review
+        displayName: Upload review inputs and verdict
+        condition: succeededOrFailed()

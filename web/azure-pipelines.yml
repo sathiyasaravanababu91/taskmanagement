@@ -1,0 +1,72 @@
+# Web — build pipeline
+#
+# Lint, test and compile only. No container image, no deployment.
+
+trigger:
+  branches:
+    include: [main]
+
+pr:
+  branches:
+    include: [main]
+
+pool:
+  vmImage: ubuntu-latest
+
+variables:
+  # Matches the Dockerfile's node:22-alpine build stage.
+  nodeVersion: 22.x
+
+steps:
+  - task: NodeTool@0
+    displayName: Install Node
+    inputs:
+      versionSpec: $(nodeVersion)
+
+  - task: Cache@2
+    displayName: Restore npm cache
+    inputs:
+      key: 'npm | "$(Agent.OS)" | package-lock.json'
+      restoreKeys: 'npm | "$(Agent.OS)"'
+      path: $(Pipeline.Workspace)/.npm
+
+  - script: npm ci --cache $(Pipeline.Workspace)/.npm --prefer-offline
+    displayName: Install dependencies
+
+  # oxlint exits 0 on warnings, so this reports but does not gate. Add
+  # --deny-warnings once the existing warnings are cleared.
+  - script: npm run lint
+    displayName: Lint
+
+  # JUnit and Cobertura are produced via CLI flags rather than by changing
+  # package.json, so the repo's own scripts stay CI-agnostic.
+  - script: >
+      npx vitest run
+      --reporter=default
+      --reporter=junit
+      --outputFile=$(Agent.TempDirectory)/vitest-junit.xml
+      --coverage
+      --coverage.reporter=cobertura
+      --coverage.reporter=text-summary
+      --coverage.reportsDirectory=$(Agent.TempDirectory)/coverage
+    displayName: Test
+
+  - task: PublishTestResults@2
+    displayName: Publish test results
+    condition: succeededOrFailed()
+    inputs:
+      testResultsFormat: JUnit
+      testResultsFiles: $(Agent.TempDirectory)/vitest-junit.xml
+      testRunTitle: Web
+      failTaskOnFailedTests: true
+
+  - task: PublishCodeCoverageResults@2
+    displayName: Publish coverage
+    condition: succeededOrFailed()
+    inputs:
+      summaryFileLocation: $(Agent.TempDirectory)/coverage/cobertura-coverage.xml
+      pathToSources: $(Build.SourcesDirectory)/src
+
+  # `npm run build` is `tsc -b && vite build`, so this type-checks as well as bundles.
+  - script: npm run build
+    displayName: Build

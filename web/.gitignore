@@ -1,0 +1,10 @@
+# Node
+node_modules/
+dist/
+coverage/
+.vite/
+
+# Editors / OS
+.idea/
+.vscode/
+.DS_Store

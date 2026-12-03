@@ -1,0 +1,55 @@
+# Platform — build pipeline
+#
+# No application code here, so there is nothing to compile or unit test. What can
+# break is the composition itself, and `docker compose config` is the equivalent
+# of a compile: it resolves interpolation, anchors and the schema.
+#
+# This pipeline does not build images or boot the stack — it needs none of the
+# sibling repos.
+
+trigger:
+  branches:
+    include: [main]
+
+pr:
+  branches:
+    include: [main]
+
+pool:
+  vmImage: ubuntu-latest
+
+steps:
+  # The compose file requires JWT_SIGNING_KEY (`${JWT_SIGNING_KEY:?...}`), so even
+  # `config` needs a value. A throwaway one is correct here — nothing is started,
+  # and a stored secret would add setup for no security benefit.
+  - script: |
+      set -e
+      export JWT_SIGNING_KEY=$(openssl rand -base64 48)
+      docker compose config --quiet
+      echo "compose config valid"
+    displayName: Validate compose file
+
+  - script: |
+      set -e
+      export JWT_SIGNING_KEY=$(openssl rand -base64 48)
+      services=$(docker compose config --services | sort | tr '\n' ' ')
+      echo "services: $services"
+      [ "$services" = "gateway identity tasks web " ] || {
+        echo "##vso[task.logissue type=error]Unexpected service set: $services"
+        exit 1
+      }
+    displayName: Assert expected services
+
+  # Guards the property the `:?` syntax exists to provide: a stack must never boot
+  # on an implicit default signing key. If someone reintroduces a `:-` fallback,
+  # this step catches it.
+  - script: |
+      set -e
+      if docker compose config --quiet 2>/dev/null; then
+        echo "##vso[task.logissue type=error]compose resolved with no JWT_SIGNING_KEY set — a default signing key has been reintroduced"
+        exit 1
+      fi
+      echo "compose correctly refuses to resolve without JWT_SIGNING_KEY"
+    displayName: Assert no default signing key
+    env:
+      JWT_SIGNING_KEY: ''

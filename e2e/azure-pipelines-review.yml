@@ -1,0 +1,242 @@
+# E2E — Copilot review on pull requests
+#
+# Pilot. Deliberately self-contained: no `extends`, no `resources: repositories`,
+# no checkout of any other repo. The posting script lives in this repo at
+# ci/post-review-to-ado.mjs.
+#
+# That is a conscious choice, not an oversight. A shared template is the right
+# end state, but extracting one before it has run successfully on two repos is
+# abstracting on a guess. Once this proves out here and on one service repo,
+# lift it into platform/ci/ and replace this file with a 25-line `extends`.
+#
+# The build pipeline (azure-pipelines.yml) is untouched and stays dependency-free:
+# no Copilot licence, no GH_TOKEN, no cross-repo reference.
+#
+# Separately: Copilot never posts anything. It runs with no write or network
+# tools and its only output is verdict.json; ci/post-review-to-ado.mjs does the
+# posting. A confused model yields a badly worded comment, never a stray API call.
+
+trigger: none
+
+pr:
+  branches:
+    include: [main]
+
+pool:
+  vmImage: ubuntu-latest
+
+parameters:
+  - name: failOnRequestChanges
+    displayName: Fail the build when the review requests changes
+    type: boolean
+    default: false
+  - name: maxDiffBytes
+    displayName: Cap on diff size sent to the model
+    type: number
+    default: 200000
+
+variables:
+  # Create under Pipelines → Library. Must hold GH_TOKEN with Copilot access.
+  - group: copilot-review
+
+jobs:
+  - job: CopilotReview
+    displayName: Copilot review
+    condition: eq(variables['Build.Reason'], 'PullRequest')
+    timeoutInMinutes: 20
+
+    steps:
+      - checkout: self
+        # The diff is computed against the merge-base, which needs real history.
+        fetchDepth: 0
+        # Without this the agent does not leave the OAuth token in .git/config, and
+        # any later `git fetch` dies with "could not read Password ... terminal
+        # prompts disabled".
+        persistCredentials: true
+
+      - task: NodeTool@0
+        displayName: Install Node
+        inputs:
+          versionSpec: 22.x
+
+      - script: npm install -g @github/copilot
+        displayName: Install Copilot CLI
+
+      - script: |
+          set -euo pipefail
+          mkdir -p .zerovity-review
+
+          # On a PR build the agent checks out the MERGE commit, so its first
+          # parent is the target-branch tip and its second is the source tip.
+          # Diffing those needs no network at all — preferred, because it cannot
+          # fail on credentials or a missing remote ref.
+          if base=$(git rev-parse --verify --quiet HEAD^1) && git rev-parse --verify --quiet HEAD^2 >/dev/null; then
+            echo "PR merge commit detected; diffing against first parent ${base}"
+          else
+            # Fallback: not a merge checkout, so fetch the target branch.
+            # TargetBranch is "refs/heads/main" for Azure Repos but a bare branch
+            # name in some contexts, so strip the prefix from the raw value.
+            target="$(System.PullRequest.TargetBranch)"
+            target="${target#refs/heads/}"
+            echo "Fetching origin/${target}"
+            git fetch --no-tags origin "+refs/heads/${target}:refs/remotes/origin/${target}"
+            base=$(git merge-base HEAD "origin/${target}")
+          fi
+
+          echo "Diffing ${base}..HEAD"
+          git diff --unified=3 "${base}" HEAD -- tests urls.ts playwright.config.ts package.json \
+            > .zerovity-review/diff.patch
+          bytes=$(wc -c < .zerovity-review/diff.patch)
+          echo "diff: ${bytes} bytes"
+          if [ "${bytes}" -eq 0 ]; then
+            echo "No reviewable changes."
+            echo "##vso[task.setvariable variable=HasDiff]false"
+          else
+            # Truncate rather than fail — a partial review beats none.
+            head -c ${{ parameters.maxDiffBytes }} .zerovity-review/diff.patch > .zerovity-review/t \
+              && mv .zerovity-review/t .zerovity-review/diff.patch
+            echo "##vso[task.setvariable variable=HasDiff]true"
+          fi
+        displayName: Compute diff
+
+      - script: |
+          set -euo pipefail
+          {
+            echo "You are reviewing a pull request in the Task Management E2E repository."
+            echo
+            echo "This repo contains ONLY Playwright end-to-end tests. There is no"
+            echo "application code here. Review it as test code."
+            echo
+            echo "## What matters in this repo"
+            echo
+            echo "- Flakiness. Flag any \`waitForTimeout\`, \`sleep\`, or assertion that"
+            echo "  races the UI. Web-first assertions (\`await expect(locator)...\`) retry;"
+            echo "  a bare \`expect(await locator...)\` does not."
+            echo "- Missing \`await\` on a Playwright call — silently passes, tests nothing."
+            echo "- Selector brittleness. This suite queries by role and label on purpose."
+            echo "  A new CSS/nth-child/XPath selector is a regression; data-testid is for"
+            echo "  non-interactive assertions only."
+            echo "- Test isolation. Every test registers its own account via the \`auto\`"
+            echo "  fixture. Flag anything that shares state between tests or depends on"
+            echo "  execution order."
+            echo "- Strict-mode violations: a locator that can match more than one element."
+            echo "- Layering. Browser specs belong in auth.spec.ts/tasks.spec.ts; pure HTTP"
+            echo "  checks belong in gateway.spec.ts. Flag a browser test that only asserts"
+            echo "  API behaviour."
+            echo "- Changes to urls.ts or playwright.config.ts that would break external"
+            echo "  mode (E2E_WEB_URL / E2E_GATEWAY_URL must keep working with no stack)."
+            echo
+            echo "Do NOT comment on: formatting, naming preferences, or the absence of"
+            echo "tests for application code that does not live in this repo."
+            echo
+            echo "## Output contract — follow exactly"
+            echo
+            echo "PRINT one JSON object as your final output. Do not write any file"
+            echo "and do not post any comment — you have no write or network tools,"
+            echo "so attempting either will fail. Printing is the only way to answer."
+            echo
+            echo "Surrounding prose is tolerated but unhelpful. If you print more than"
+            echo "one JSON object, the LAST one is taken as your answer."
+            echo
+            echo '{'
+            echo '  "verdict": "approve" | "comment" | "request_changes",'
+            echo '  "summary": "two sentences at most",'
+            echo '  "findings": [{'
+            echo '    "file": "repo-relative path",'
+            echo '    "line": 42,'
+            echo '    "severity": "critical|high|medium|low|info",'
+            echo '    "rule": "optional short identifier",'
+            echo '    "summary": "one sentence",'
+            echo '    "detail": "why it matters (optional)",'
+            echo '    "suggestion": "replacement code (optional)"'
+            echo '  }]'
+            echo '}'
+            echo
+            echo "Report only defects you can point at in the diff. No style opinions,"
+            echo "no praise, no speculation. Omit a line number rather than guessing one."
+            echo "If the diff is clean, return verdict approve with an empty findings array."
+            echo
+            if [ -f README.md ]; then
+              echo "## Repository README — the conventions this suite follows"
+              head -c 20000 README.md
+              echo
+            fi
+            echo "## Diff"
+            echo '```diff'
+            cat .zerovity-review/diff.patch
+            echo '```'
+          } > .zerovity-review/prompt.md
+          echo "prompt bytes: $(wc -c < .zerovity-review/prompt.md)"
+        displayName: Build prompt
+        condition: and(succeeded(), eq(variables.HasDiff, 'true'))
+
+      # Read-only by construction: no write tools at all, not even a shell that
+      # could redirect. The reviewer therefore cannot create a file — it prints
+      # its answer and ci/extract-verdict.mjs recovers the JSON from stdout.
+      - script: |
+          set -uo pipefail
+
+          # Copilot rejects classic PATs outright. Checking the prefix here turns
+          # a confusing late failure into an immediate, explicit one. Only the
+          # prefix is ever examined, never the token itself.
+          case "${GH_TOKEN:-}" in
+            "")
+              echo "##vso[task.logissue type=error]GH_TOKEN is empty. Check the 'copilot-review' variable group is linked to this pipeline."
+              exit 1 ;;
+            ghp_*|gho_*|ghu_*|ghs_*)
+              echo "##vso[task.logissue type=error]GH_TOKEN is a classic PAT, which Copilot does not accept. Replace it with a fine-grained token (starts with github_pat_)."
+              exit 1 ;;
+            github_pat_*)
+              echo "GH_TOKEN looks like a fine-grained PAT." ;;
+            *)
+              echo "##vso[task.logissue type=warning]GH_TOKEN has an unrecognised prefix; continuing anyway." ;;
+          esac
+
+          # This CLI takes the prompt as text (--prompt), not a path.
+          # ARG_MAX on Linux is ~2 MB; maxDiffBytes caps the prompt well below it.
+          set +e
+          copilot \
+            --prompt "$(cat .zerovity-review/prompt.md)" \
+            --allow-tool 'shell(cat:*)' \
+            --allow-tool 'shell(head:*)' \
+            --allow-tool 'shell(grep:*)' \
+            --deny-tool 'edit' \
+            --deny-tool 'write_file' \
+            > .zerovity-review/copilot-stdout.txt 2>&1
+          status=$?
+          set -e
+
+          echo "copilot exited ${status}"
+          echo "--- last 40 lines of output ---"
+          tail -40 .zerovity-review/copilot-stdout.txt || true
+          echo "--- end output ---"
+
+          # A non-zero exit still leaves usable output surprisingly often, so try
+          # the extraction regardless and let it decide.
+          node ci/extract-verdict.mjs \
+            --input .zerovity-review/copilot-stdout.txt \
+            --output .zerovity-review/verdict.json
+        displayName: Run Copilot review
+        condition: and(succeeded(), eq(variables.HasDiff, 'true'))
+        env:
+          GH_TOKEN: $(GH_TOKEN)
+          GITHUB_TOKEN: $(GH_TOKEN)
+
+      # SYSTEM_ACCESSTOKEN is not exposed to scripts unless mapped here.
+      - script: node ci/post-review-to-ado.mjs --verdict .zerovity-review/verdict.json
+        displayName: Post review to the PR
+        condition: and(succeeded(), eq(variables.HasDiff, 'true'))
+        continueOnError: ${{ not(parameters.failOnRequestChanges) }}
+        env:
+          SYSTEM_ACCESSTOKEN: $(System.AccessToken)
+
+      # The prompt and verdict are the audit trail for what the model was shown
+      # and what it said — keep them even when the job fails.
+      # Suffixed with the attempt number because re-running a failed job keeps the
+      # same build id, and an artifact name can only be published once per build.
+      # Without this, every retry fails on "artifact already exists" — after the
+      # real work has already succeeded.
+      - publish: .zerovity-review
+        artifact: copilot-review-$(System.JobAttempt)
+        displayName: Upload review inputs and verdict
+        condition: succeededOrFailed()

@@ -1,0 +1,64 @@
+# Tasks Service — build pipeline
+#
+# Compile and test only. No container image, no deployment.
+# Self-contained: this repo builds and tests with no reference to any other repo,
+# which is the same property architecture.md requires of the source.
+
+trigger:
+  branches:
+    include: [main]
+
+pr:
+  branches:
+    include: [main]
+
+pool:
+  vmImage: ubuntu-latest
+
+variables:
+  buildConfiguration: Release
+  DOTNET_NOLOGO: 'true'
+  DOTNET_CLI_TELEMETRY_OPTOUT: 'true'
+  DOTNET_SKIP_FIRST_TIME_EXPERIENCE: 'true'
+
+steps:
+  # Hosted agents do not reliably carry .NET 10 yet — pin it explicitly.
+  - task: UseDotNet@2
+    displayName: Install .NET SDK 10
+    inputs:
+      packageType: sdk
+      version: 10.0.x
+
+  - script: dotnet restore
+    displayName: Restore
+
+  # No explicit project path: the repo root holds TaskManagement.Tasks.slnx,
+  # which the CLI resolves on its own.
+  - script: dotnet build --no-restore --configuration $(buildConfiguration)
+    displayName: Build
+
+  - script: >
+      dotnet test
+      --no-build
+      --configuration $(buildConfiguration)
+      --logger "trx;LogFileName=tasks-tests.trx"
+      --collect:"XPlat Code Coverage"
+      --results-directory $(Agent.TempDirectory)/testresults
+    displayName: Test
+
+  - task: PublishTestResults@2
+    displayName: Publish test results
+    condition: succeededOrFailed()
+    inputs:
+      testResultsFormat: VSTest
+      testResultsFiles: '**/*.trx'
+      searchFolder: $(Agent.TempDirectory)/testresults
+      testRunTitle: Tasks Service
+      failTaskOnFailedTests: true
+
+  - task: PublishCodeCoverageResults@2
+    displayName: Publish coverage
+    condition: succeededOrFailed()
+    inputs:
+      summaryFileLocation: $(Agent.TempDirectory)/testresults/**/coverage.cobertura.xml
+      pathToSources: $(Build.SourcesDirectory)/src

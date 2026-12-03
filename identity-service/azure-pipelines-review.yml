@@ -1,0 +1,29 @@
+# Identity Service — Copilot review (separate from the build pipeline)
+#
+# Kept apart from azure-pipelines.yml on purpose: the build must stay fast,
+# dependency-free and able to run without a Copilot licence or a GH_TOKEN. This
+# one only ever runs on pull requests.
+
+trigger: none
+
+pr:
+  branches:
+    include: [main]
+
+pool:
+  vmImage: ubuntu-latest
+
+# Shared *template*, not shared source — see the note at the top of the template.
+resources:
+  repositories:
+    - repository: platform
+      type: git
+      name: TaskManagement/platform
+      ref: refs/heads/main
+
+extends:
+  template: ci/copilot-review-template.yml@platform
+  parameters:
+    reviewScope: 'src tests'
+    # Start advisory. Flip to true once the signal-to-noise ratio is proven.
+    failOnRequestChanges: false

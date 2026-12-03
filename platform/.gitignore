@@ -1,0 +1,7 @@
+# Local secrets
+.env
+
+# Editors / OS
+.idea/
+.vscode/
+.DS_Store

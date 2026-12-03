@@ -1,0 +1,15 @@
+{
+  "name": "taskmanagement-e2e",
+  "version": "1.0.0",
+  "scripts": {
+    "test": "playwright test",
+    "test:clean": "rm -rf .e2e-data && playwright test",
+    "test:ui": "playwright test --ui",
+    "test:compose": "E2E_WEB_URL=http://localhost:5173 E2E_GATEWAY_URL=http://localhost:7080 playwright test",
+    "report": "playwright show-report"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.65.0"
+  },
+  "private": true
+}

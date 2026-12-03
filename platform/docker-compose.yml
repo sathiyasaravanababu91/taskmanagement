@@ -1,0 +1,84 @@
+name: taskmanagement
+
+# Each service lives in its own repository. The build contexts below assume the
+# repos are cloned as siblings of this one:
+#
+#   workspace/
+#     identity-service/   tasks-service/   gateway-service/   web/   deploy/
+#
+# In a real pipeline each repo publishes its own tagged image and this file would
+# reference those instead — see `image:` lines, commented out next to each build.
+
+x-jwt: &jwt
+  # Shared across services so tokens minted by Identity validate in Tasks.
+  # Required, with no fallback: the services run as Production here and refuse the
+  # checked-in dev-only key. Set it in .env (see .env.example).
+  Jwt__Issuer: taskmanagement.identity
+  Jwt__Audience: taskmanagement.api
+  Jwt__SigningKey: ${JWT_SIGNING_KEY:?JWT_SIGNING_KEY is not set. Copy .env.example to .env and generate one with openssl rand -base64 48}
+
+x-healthcheck: &healthcheck
+  test: ['CMD', 'wget', '--spider', '-q', 'http://localhost:8080/health']
+  interval: 10s
+  timeout: 3s
+  retries: 10
+  start_period: 15s
+
+services:
+  identity:
+    # image: ghcr.io/taskmanagement/identity-service:latest
+    build:
+      context: ../identity-service
+    environment:
+      <<: *jwt
+      ASPNETCORE_ENVIRONMENT: Production
+    volumes:
+      - identity-data:/data
+    healthcheck: *healthcheck
+
+  tasks:
+    # image: ghcr.io/taskmanagement/tasks-service:latest
+    build:
+      context: ../tasks-service
+    environment:
+      <<: *jwt
+      ASPNETCORE_ENVIRONMENT: Production
+      Services__Identity__BaseUrl: http://identity:8080
+    volumes:
+      - tasks-data:/data
+    depends_on:
+      identity:
+        condition: service_healthy
+    healthcheck: *healthcheck
+
+  gateway:
+    # image: ghcr.io/taskmanagement/gateway-service:latest
+    build:
+      context: ../gateway-service
+    environment:
+      ASPNETCORE_ENVIRONMENT: Production
+      ReverseProxy__Clusters__identity__Destinations__primary__Address: http://identity:8080/
+      ReverseProxy__Clusters__tasks__Destinations__primary__Address: http://tasks:8080/
+      Cors__AllowedOrigins__0: http://localhost:5173
+    ports:
+      - '7080:8080'
+    depends_on:
+      identity:
+        condition: service_healthy
+      tasks:
+        condition: service_healthy
+    healthcheck: *healthcheck
+
+  web:
+    # image: ghcr.io/taskmanagement/web:latest
+    build:
+      context: ../web
+    ports:
+      - '5173:80'
+    depends_on:
+      gateway:
+        condition: service_healthy
+
+volumes:
+  identity-data:
+  tasks-data:
